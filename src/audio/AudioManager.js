@@ -1,224 +1,222 @@
-import * as THREE from 'three';
 import { EventEmitter } from '../utils/helpers.js';
-import { GAME_CONFIG } from '../utils/constants.js';
 
 export class AudioManager extends EventEmitter {
   constructor(listener) {
     super();
     this.listener = listener;
-    this.masterVolume = 1.0;
-    this.musicVolume = 0.7;
-    this.sfxVolume = 1.0;
+    this.ctx = listener?.context || null;
+    this.masterVolume = 0.7;
+    this.musicVolume = 0.45;
+    this.sfxVolume = 0.85;
     this.muted = false;
-    this.sounds = new Map();
-    this.pools = new Map();
-    this.currentMusic = null;
-    this.musicCrossfade = 0;
-    this.reverb = null;
-    this.initReverb();
+    this.ambientNodes = null;
+    this.heartbeatTimer = 0;
     this.loadSettings();
   }
-  initReverb() {
-    this.reverb = new THREE.AudioListener();
-    this.reverbGain = this.listener.context.createGain();
-    this.reverbGain.gain.value = 0.3;
-    this.convolver = this.listener.context.createConvolver();
-    this.convolver.connect(this.reverbGain);
-    this.reverbGain.connect(this.listener.context.destination);
-    this.generateImpulseResponse();
-  }
-  generateImpulseResponse() {
-    const sampleRate = this.listener.context.sampleRate;
-    const length = sampleRate * 2;
-    const impulse = this.listener.context.createBuffer(2, length, sampleRate);
-    for (let channel = 0; channel < 2; channel++) {
-      const data = impulse.getChannelData(channel);
-      for (let i = 0; i < length; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 2);
+
+  _ensureContext() {
+    if (!this.ctx) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) this.ctx = new AudioCtx();
+      } catch {
+        return null;
       }
     }
-    this.convolver.buffer = impulse;
-  }
-  loadSettings() {
-    const saved = localStorage.getItem('audioSettings');
-    if (saved) {
-      const s = JSON.parse(saved);
-      this.masterVolume = s.master ?? 1;
-      this.musicVolume = s.music ?? 0.7;
-      this.sfxVolume = s.sfx ?? 1;
-      this.muted = s.muted ?? false;
+    if (this.ctx && this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
     }
+    return this.ctx;
   }
+
+  loadSettings() {
+    try {
+      const s = JSON.parse(localStorage.getItem('rob-a-granny-audio') || 'null');
+      if (s) {
+        this.masterVolume = s.master ?? 0.7;
+        this.musicVolume = s.music ?? 0.45;
+        this.sfxVolume = s.sfx ?? 0.85;
+        this.muted = s.muted ?? false;
+      }
+    } catch {}
+  }
+
   saveSettings() {
-    localStorage.setItem('audioSettings', JSON.stringify({
-      master: this.masterVolume,
-      music: this.musicVolume,
-      sfx: this.sfxVolume,
-      muted: this.muted,
-    }));
+    try {
+      localStorage.setItem('rob-a-granny-audio', JSON.stringify({
+        master: this.masterVolume,
+        music: this.musicVolume,
+        sfx: this.sfxVolume,
+        muted: this.muted,
+      }));
+    } catch {}
   }
+
   setMasterVolume(v) {
     this.masterVolume = Math.max(0, Math.min(1, v));
-    this.updateAllVolumes();
+    if (this.ambientNodes) {
+      this.ambientNodes.gain.gain.setTargetAtTime(this.muted ? 0 : this.masterVolume * this.musicVolume * 0.08, this.ctx.currentTime, 0.1);
+    }
     this.saveSettings();
   }
+
   setMusicVolume(v) {
     this.musicVolume = Math.max(0, Math.min(1, v));
-    if (this.currentMusic) this.currentMusic.setVolume(this.musicVolume * this.masterVolume);
+    if (this.ambientNodes) {
+      this.ambientNodes.gain.gain.setTargetAtTime(this.muted ? 0 : this.masterVolume * this.musicVolume * 0.08, this.ctx.currentTime, 0.1);
+    }
     this.saveSettings();
   }
+
   setSfxVolume(v) {
     this.sfxVolume = Math.max(0, Math.min(1, v));
     this.saveSettings();
   }
+
+  setSFXVolume(v) { this.setSfxVolume(v); }
+  setVoiceVolume() {}
+
   toggleMute() {
     this.muted = !this.muted;
-    this.listener.context.suspend().catch(() => {});
-    if (!this.muted) this.listener.context.resume().catch(() => {});
-    this.updateAllVolumes();
+    if (this.ambientNodes && this.ctx) {
+      this.ambientNodes.gain.gain.setTargetAtTime(this.muted ? 0 : this.masterVolume * this.musicVolume * 0.08, this.ctx.currentTime, 0.1);
+    }
     this.saveSettings();
   }
-  updateAllVolumes() {
-    const mult = this.muted ? 0 : this.masterVolume;
-    this.sounds.forEach(sound => {
-      if (sound.isMusic) {
-        sound.setVolume(sound.baseVolume * this.musicVolume * mult);
-      } else {
-        sound.setVolume(sound.baseVolume * this.sfxVolume * mult);
+
+  startAmbient() {
+    const ctx = this._ensureContext();
+    if (!ctx || this.ambientNodes) return;
+    try {
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc1.type = 'triangle';
+      osc1.frequency.value = 55;
+      osc2.type = 'sine';
+      osc2.frequency.value = 82.41;
+      filter.type = 'lowpass';
+      filter.frequency.value = 210;
+      gain.gain.value = this.muted ? 0 : this.masterVolume * this.musicVolume * 0.08;
+      osc1.connect(filter);
+      osc2.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      osc1.start();
+      osc2.start();
+      this.ambientNodes = { osc1, osc2, gain };
+    } catch {}
+  }
+
+  stopAmbient() {
+    if (!this.ambientNodes) return;
+    try {
+      this.ambientNodes.osc1.stop();
+      this.ambientNodes.osc2.stop();
+    } catch {}
+    this.ambientNodes = null;
+  }
+
+  _vol(scale = 1) {
+    return this.muted ? 0 : this.masterVolume * this.sfxVolume * scale;
+  }
+
+  playTone(freq, duration = 0.18, type = 'sine', scale = 0.25, endFreq = null) {
+    const v = this._vol(scale);
+    if (v <= 0.001) return;
+    const ctx = this._ensureContext();
+    if (!ctx) return;
+    try {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, ctx.currentTime);
+      if (endFreq !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), ctx.currentTime + duration);
       }
-    });
+      gain.gain.setValueAtTime(v, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + duration + 0.02);
+    } catch {}
   }
-  createSound(buffer, options = {}) {
-    const sound = new THREE.PositionalAudio(this.listener);
-    sound.setBuffer(buffer);
-    sound.setLoop(options.loop || false);
-    sound.setVolume((options.volume || 1) * this.masterVolume * (options.isMusic ? this.musicVolume : this.sfxVolume));
-    sound.setRefDistance(options.refDistance || 5);
-    sound.setRolloffFactor(options.rolloff || 1);
-    sound.setDistanceModel(options.distanceModel || 'inverse');
-    sound.baseVolume = options.volume || 1;
-    sound.isMusic = options.isMusic || false;
-    sound.userData = options.userData || {};
-    return sound;
-  }
-  getPooledSound(buffer, options = {}) {
-    const key = buffer.uuid || buffer;
-    if (!this.pools.has(key)) this.pools.set(key, []);
-    const pool = this.pools.get(key);
-    let sound = pool.find(s => !s.isPlaying);
-    if (!sound) {
-      sound = this.createSound(buffer, options);
-      pool.push(sound);
+
+  playProceduralSound(type, _pos = null, options = {}) {
+    const v = options.volume ?? 0.5;
+    switch (type) {
+      case 'footstep': {
+        const pitch = options.running ? 115 : options.crouching ? 65 : 88;
+        this.playTone(pitch + Math.random() * 18, 0.075, 'triangle', 0.18 * v, 38);
+        break;
+      }
+      case 'door':
+        this.playTone(150, 0.28, 'sawtooth', 0.16 * v, 82);
+        break;
+      case 'creak':
+        this.playTone(340, 0.52, 'sawtooth', 0.12 * v, 175);
+        break;
+      case 'shatter':
+        this.playTone(1450, 0.14, 'square', 0.22 * v, 420);
+        setTimeout(() => this.playTone(980, 0.18, 'triangle', 0.18 * v, 210), 40);
+        setTimeout(() => this.playTone(620, 0.24, 'sawtooth', 0.12 * v, 140), 90);
+        break;
+      case 'heartbeat':
+        this.playTone(64, 0.12, 'sine', 0.34 * v, 36);
+        setTimeout(() => this.playTone(54, 0.11, 'sine', 0.22 * v, 32), 140);
+        break;
+      case 'alert':
+        this.playTone(520, 0.12, 'sawtooth', 0.24 * v, 760);
+        setTimeout(() => this.playTone(760, 0.24, 'triangle', 0.22 * v, 640), 110);
+        break;
+      case 'pickup': {
+        const order = options.rarityOrder ?? 0;
+        const notes = [523, 659, 784, 1046];
+        const base = notes[Math.min(3, order)];
+        this.playTone(base, 0.14, 'triangle', 0.24 * v);
+        setTimeout(() => this.playTone(base * 1.25, 0.22, 'sine', 0.22 * v), 75);
+        if (order >= 2) {
+          setTimeout(() => this.playTone(base * 1.5, 0.28, 'sine', 0.24 * v), 150);
+        }
+        break;
+      }
+      case 'sell':
+        this.playTone(660, 0.1, 'triangle', 0.2 * v);
+        setTimeout(() => this.playTone(880, 0.18, 'triangle', 0.22 * v), 80);
+        break;
+      case 'victory':
+        [523, 659, 784, 1046].forEach((n, i) => {
+          setTimeout(() => this.playTone(n, 0.26, 'triangle', 0.26 * v), i * 110);
+        });
+        break;
+      case 'caught':
+        [290, 260, 220, 155].forEach((n, i) => {
+          setTimeout(() => this.playTone(n, 0.28, 'sawtooth', 0.2 * v, n * 0.85), i * 140);
+        });
+        break;
+      default:
+        this.playTone(440, 0.12, 'sine', 0.15 * v);
     }
-    return sound;
   }
-  playSound(buffer, position, options = {}) {
-    const sound = this.getPooledSound(buffer, options);
-    if (position) sound.position.copy(position);
-    sound.play();
-    return sound;
-  }
-  playSoundAtEntity(buffer, entity, options = {}) {
-    const sound = this.getPooledSound(buffer, options);
-    sound.position.copy(entity.position);
-    if (entity.getWorldPosition) entity.getWorldPosition(sound.position);
-    sound.play();
-    return sound;
-  }
-  playMusic(buffer, options = {}) {
-    if (this.currentMusic) {
-      this.crossfadeTo(buffer, options);
+
+  updateHeartbeat(deltaTime, grannyDistance, isChasing) {
+    if (grannyDistance > 11 && !isChasing) {
+      this.heartbeatTimer = 0;
       return;
     }
-    const sound = this.createSound(buffer, { ...options, loop: true, isMusic: true });
-    this.currentMusic = sound;
-    sound.play();
-    this.emit('musicStart', sound);
-  }
-  crossfadeTo(buffer, options = {}) {
-    const newMusic = this.createSound(buffer, { ...options, loop: true, isMusic: true, volume: 0 });
-    const oldMusic = this.currentMusic;
-    newMusic.play();
-    let t = 0;
-    const duration = options.fadeDuration || 2;
-    const animate = () => {
-      t += 1/60;
-      const progress = Math.min(t / duration, 1);
-      if (oldMusic) oldMusic.setVolume(oldMusic.baseVolume * this.musicVolume * this.masterVolume * (1 - progress));
-      newMusic.setVolume(newMusic.baseVolume * this.musicVolume * this.masterVolume * progress);
-      if (progress < 1) requestAnimationFrame(animate);
-      else {
-        if (oldMusic) oldMusic.stop();
-        this.currentMusic = newMusic;
-      }
-    };
-    animate();
-  }
-  stopMusic(fadeTime = 1) {
-    if (!this.currentMusic) return;
-    const startVol = this.currentMusic.getVolume();
-    let t = 0;
-    const animate = () => {
-      t += 1/60;
-      const progress = Math.min(t / fadeTime, 1);
-      this.currentMusic.setVolume(startVol * (1 - progress));
-      if (progress < 1) requestAnimationFrame(animate);
-      else {
-        this.currentMusic.stop();
-        this.currentMusic = null;
-      }
-    };
-    animate();
-  }
-  setReverbAmount(amount) {
-    this.reverbGain.gain.value = Math.max(0, Math.min(1, amount));
-  }
-  applyReverb(sound) {
-    if (sound && sound.filter) {
-      sound.disconnect();
-      sound.connect(this.convolver);
-      sound.connect(this.listener.context.destination);
+    const interval = isChasing ? 0.55 : Math.max(0.65, grannyDistance / 11);
+    this.heartbeatTimer += deltaTime;
+    if (this.heartbeatTimer >= interval) {
+      this.heartbeatTimer = 0;
+      const vol = isChasing ? 0.9 : Math.max(0.2, 1 - grannyDistance / 11);
+      this.playProceduralSound('heartbeat', null, { volume: vol });
     }
   }
-  generateProceduralSound(type) {
-    const ctx = this.listener.context;
-    const duration = type === 'footstep' ? 0.15 : type === 'door' ? 0.5 : type === 'creak' ? 0.8 : 0.3;
-    const buffer = ctx.createBuffer(1, ctx.sampleRate * duration, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    if (type === 'footstep') {
-      for (let i = 0; i < data.length; i++) {
-        const t = i / data.length;
-        data[i] = (Math.random() * 2 - 1) * Math.exp(-t * 20) * 0.3;
-      }
-    } else if (type === 'door') {
-      for (let i = 0; i < data.length; i++) {
-        const t = i / data.length;
-        data[i] = Math.sin(t * Math.PI * 40) * Math.exp(-t * 5) * 0.2;
-      }
-    } else if (type === 'creak') {
-      for (let i = 0; i < data.length; i++) {
-        const t = i / data.length;
-        data[i] = Math.sin(t * Math.PI * 200 + Math.sin(t * Math.PI * 10) * 5) * Math.exp(-t * 3) * 0.15;
-      }
-    } else if (type === 'heartbeat') {
-      for (let i = 0; i < data.length; i++) {
-        const t = i / data.length;
-        data[i] = Math.sin(t * Math.PI * 60) * Math.exp(-(t % 0.5) * 10) * 0.2;
-      }
-    }
-    return buffer;
-  }
-  playProceduralSound(type, position, options = {}) {
-    const buffer = this.generateProceduralSound(type);
-    return this.playSound(buffer, position, { ...options, volume: options.volume || 0.5 });
-  }
-  update(deltaTime) {
-  }
+
   dispose() {
-    this.stopMusic(0);
-    this.sounds.forEach(s => s.stop());
-    this.sounds.clear();
-    this.pools.forEach(pool => pool.forEach(s => s.disconnect()));
-    this.pools.clear();
+    this.stopAmbient();
+    this.clear();
   }
 }

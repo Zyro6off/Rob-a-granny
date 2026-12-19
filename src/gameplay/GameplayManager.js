@@ -1,7 +1,5 @@
-import * as THREE from 'three';
 import { EventEmitter } from '../utils/helpers.js';
-import { GAME_CONFIG, LOOT_TABLE } from '../utils/constants.js';
-import { MathUtils } from '../utils/helpers.js';
+import { GAME_CONFIG } from '../utils/constants.js';
 
 export class GameplayManager extends EventEmitter {
   constructor(house, player, granny, audioManager) {
@@ -10,28 +8,34 @@ export class GameplayManager extends EventEmitter {
     this.player = player;
     this.granny = granny;
     this.audioManager = audioManager;
+
     this.inventory = [];
     this.maxInventorySlots = 8;
-    this.currentLoot = [];
+    this.sellMult = 1.0;
+    this.doorNoiseMult = 1.0;
+    this.grannyRadar = false;
     this.totalMoney = 0;
     this.sessionMoney = 0;
     this.collectedItems = [];
+    this.collection = {}; // { itemId: { name, rarity, count, bestPrice } }
+    this.unlockedHouses = ['classic'];
+
     this.gameState = GAME_CONFIG.GAME_STATES.MENU;
     this.difficulty = 'normal';
     this.currentHouse = 'classic';
     this.timeOfDay = 'EVENING';
     this.gameTimer = 0;
-    this.startTime = 0;
     this.lootCount = 0;
-    this.noiseAlerts = 0;
+    this.wasChased = false;
+    this.foundSecretThisRun = false;
     this.timesCaught = 0;
     this.escapedCount = 0;
     this.perfectEscapes = 0;
-    this.legendaryFound = 0;
     this.upgrades = {};
     this.achievements = {};
     this.dailyChallenges = {};
-    this.lastDailyReset = 0;
+    this.lastDailyReset = '';
+    this.newlyUnlockedAchievements = [];
     this.stats = {
       totalPlayTime: 0,
       totalRuns: 0,
@@ -39,26 +43,29 @@ export class GameplayManager extends EventEmitter {
       totalItemsCollected: 0,
       totalMoneyEarned: 0,
       highestSingleRun: 0,
-      favoriteHouse: 'classic',
     };
+
     this.loadProgress();
     this.initDailyChallenges();
+    this.applyAllUpgrades();
   }
+
+  get totalMoneyEarned() {
+    return this.totalMoney;
+  }
+
   initDailyChallenges() {
     const today = new Date().toDateString();
     if (this.lastDailyReset !== today) {
       this.lastDailyReset = today;
-      GAME_CONFIG.DAILY_CHALLENGES.forEach(challenge => {
-        this.dailyChallenges[challenge.id] = {
-          ...challenge,
-          progress: 0,
-          completed: false,
-          claimed: false,
-        };
+      this.dailyChallenges = {};
+      GAME_CONFIG.DAILY_CHALLENGES.forEach((c) => {
+        this.dailyChallenges[c.id] = { ...c, progress: 0, completed: false, claimed: false };
       });
       this.saveProgress();
     }
   }
+
   startGame(houseId = 'classic', difficulty = 'normal', timeOfDay = 'EVENING') {
     this.currentHouse = houseId;
     this.difficulty = difficulty;
@@ -66,341 +73,355 @@ export class GameplayManager extends EventEmitter {
     this.gameState = GAME_CONFIG.GAME_STATES.PLAYING;
     this.sessionMoney = 0;
     this.collectedItems = [];
-    this.lootCount = 0;
-    this.noiseAlerts = 0;
-    this.startTime = performance.now();
-    this.gameTimer = 0;
     this.inventory = [];
-    this.house.lootSpots.forEach(spot => spot.looted = false);
+    this.lootCount = 0;
+    this.gameTimer = 0;
+    this.wasChased = false;
+    this.foundSecretThisRun = false;
+    this.newlyUnlockedAchievements = [];
+
+    this.applyAllUpgrades();
     this.granny.setDifficulty(difficulty);
     this.house.setTimeOfDay(timeOfDay);
     this.player.reset();
     this.player.position.copy(this.house.getEntrancePosition());
     this.granny.position.copy(this.house.getBedroomPosition());
     this.granny.changeState(GAME_CONFIG.GRANNY_STATES.SLEEPING);
+
     this.emit('gameStarted', { houseId, difficulty, timeOfDay });
   }
+
   update(deltaTime) {
     if (this.gameState !== GAME_CONFIG.GAME_STATES.PLAYING) return;
     this.gameTimer += deltaTime;
     this.checkWinCondition();
-    this.updateDailyChallenges(deltaTime);
   }
+
   checkWinCondition() {
     const exitPos = this.house.getExitPosition();
-    const distToExit = this.player.position.distanceTo(exitPos);
-    if (distToExit < 3 && this.inventory.length > 0) {
+    const dist = Math.hypot(this.player.position.x - exitPos.x, this.player.position.z - exitPos.z);
+    if (dist < 2.6 && Math.abs(this.player.position.y) < 1.0 && this.inventory.length > 0) {
       this.victory();
-    } else if (distToExit < 3 && this.inventory.length === 0) {
-      this.emit('exitBlocked', 'Il faut au moins un objet pour sortir !');
     }
   }
-  onLootFound(loot, interactable) {
+
+  markChased() {
+    this.wasChased = true;
+  }
+
+  markSecretFound() {
+    if (!this.foundSecretThisRun) {
+      this.foundSecretThisRun = true;
+      this.unlockAchievement('secret_finder');
+      this.updateDailyProgress('secret_found', 1);
+    }
+  }
+
+  onLootFound(loot) {
     if (this.inventory.length >= this.getMaxSlots()) {
       this.emit('inventoryFull');
-      return;
+      return false;
     }
-    this.inventory.push(loot);
-    this.collectedItems.push(loot);
+    const finalVal = Math.round((loot.finalPrice ?? loot.value ?? 50) * this.sellMult);
+    const normalized = { ...loot, value: finalVal, finalPrice: finalVal };
+    this.inventory.push(normalized);
+    this.collectedItems.push(normalized);
     this.lootCount++;
-    this.sessionMoney += loot.finalPrice;
-    this.emit('itemCollected', loot, this.inventory.length, this.getMaxSlots());
-    this.checkAchievements(loot);
-    this.updateDailyProgress('total_loot', 1);
-    if (loot.rarity === 'LEGENDARY') {
-      this.legendaryFound++;
-      this.updateDailyProgress('legendary_found', 1);
+    this.sessionMoney += finalVal;
+    this.stats.totalItemsCollected++;
+
+    // Record in permanent Collection codex
+    const existing = this.collection[normalized.id];
+    if (existing) {
+      existing.count++;
+      existing.bestPrice = Math.max(existing.bestPrice, finalVal);
+    } else {
+      this.collection[normalized.id] = {
+        id: normalized.id,
+        name: normalized.name,
+        desc: normalized.desc,
+        rarity: normalized.rarity,
+        model: normalized.model,
+        count: 1,
+        bestPrice: finalVal,
+      };
     }
-    this.audioManager.playProceduralSound('footstep', this.player.position, { volume: 0.3 });
+
+    const rCfg = GAME_CONFIG.RARITY[normalized.rarity] || GAME_CONFIG.RARITY.COMMON;
+    this.audioManager?.playProceduralSound('pickup', null, { rarityOrder: rCfg.order, volume: 0.75 });
+    this.emit('itemCollected', normalized, this.inventory.length, this.getMaxSlots());
+
+    this.unlockAchievement('first_loot');
+    if (normalized.rarity === 'LEGENDARY') this.unlockAchievement('legend_hunter');
+    if (this.stats.totalItemsCollected >= 25) this.unlockAchievement('master_thief');
+    this.updateDailyProgress('total_loot', 1);
+    if (rCfg.order >= 1) this.updateDailyProgress('rare_found', 1);
+    this.saveProgress();
+    return true;
   }
-  onItemCollected(loot) {
-  }
-  checkAchievements(loot) {
-    GAME_CONFIG.ACHIEVEMENTS.forEach(achievement => {
-      if (this.achievements[achievement.id]) return;
-      let unlocked = false;
-      switch (achievement.id) {
-        case 'first_loot':
-          unlocked = this.collectedItems.length >= 1;
-          break;
-        case 'legend_hunter':
-          unlocked = loot.rarity === 'LEGENDARY';
-          break;
-        case 'hoarder':
-          unlocked = this.inventory.length >= 20;
-          break;
-      }
-      if (unlocked) {
-        this.unlockAchievement(achievement.id);
-      }
-    });
-  }
+
   unlockAchievement(id) {
-    const achievement = GAME_CONFIG.ACHIEVEMENTS.find(a => a.id === id);
-    if (!achievement || this.achievements[id]) return;
+    const ach = GAME_CONFIG.ACHIEVEMENTS.find((a) => a.id === id);
+    if (!ach || this.achievements[id]) return;
     this.achievements[id] = { unlocked: true, date: new Date().toISOString() };
-    this.totalMoney += achievement.reward;
-    this.emit('achievementUnlocked', achievement);
+    this.totalMoney += ach.reward;
+    this.stats.totalMoneyEarned += ach.reward;
+    this.newlyUnlockedAchievements.push(ach);
+    this.emit('achievementUnlocked', ach);
     this.saveProgress();
   }
+
   updateDailyProgress(type, amount) {
-    Object.values(this.dailyChallenges).forEach(challenge => {
-      if (challenge.type === type && !challenge.completed) {
-        challenge.progress = Math.min(challenge.target, challenge.progress + amount);
-        if (challenge.progress >= challenge.target) {
-          challenge.completed = true;
-          this.emit('dailyChallengeCompleted', challenge);
+    Object.values(this.dailyChallenges).forEach((ch) => {
+      if (ch.type === type && !ch.completed) {
+        ch.progress = Math.min(ch.target, ch.progress + amount);
+        if (ch.progress >= ch.target) {
+          ch.completed = true;
+          this.emit('dailyChallengeCompleted', ch);
         }
       }
     });
     this.saveProgress();
   }
+
   claimDailyReward(challengeId) {
-    const challenge = this.dailyChallenges[challengeId];
-    if (challenge && challenge.completed && !challenge.claimed) {
-      challenge.claimed = true;
-      this.totalMoney += challenge.reward;
-      this.emit('dailyRewardClaimed', challenge.reward);
+    const ch = this.dailyChallenges[challengeId];
+    if (ch && ch.completed && !ch.claimed) {
+      ch.claimed = true;
+      this.totalMoney += ch.reward;
+      this.stats.totalMoneyEarned += ch.reward;
+      this.audioManager?.playProceduralSound('sell', null, { volume: 0.8 });
+      this.emit('dailyRewardClaimed', ch);
       this.saveProgress();
-      return challenge.reward;
+      return ch.reward;
     }
     return 0;
   }
+
   victory() {
     this.gameState = GAME_CONFIG.GAME_STATES.VICTORY;
-    this.totalMoney += this.sessionMoney;
+    const stealthBonus = !this.wasChased ? Math.round(250 + this.sessionMoney * 0.2) : 0;
+    const speedBonus = this.gameTimer < 90 ? 300 : 0;
+    const totalWon = this.sessionMoney + stealthBonus + speedBonus;
+
+    this.totalMoney += totalWon;
     this.stats.totalRuns++;
     this.stats.successfulRuns++;
-    this.stats.totalItemsCollected += this.lootCount;
-    this.stats.totalMoneyEarned += this.sessionMoney;
+    this.stats.totalMoneyEarned += totalWon;
     this.stats.totalPlayTime += this.gameTimer;
-    if (this.sessionMoney > this.stats.highestSingleRun) {
-      this.stats.highestSingleRun = this.sessionMoney;
-    }
-    const time = this.gameTimer;
-    if (time < 180) this.unlockAchievement('speedrunner');
-    if (this.player.noiseLevel < 10) this.unlockAchievement('ghost');
+    this.stats.highestSingleRun = Math.max(this.stats.highestSingleRun, totalWon);
     this.escapedCount++;
-    if (this.noiseAlerts === 0) this.perfectEscapes++;
+    if (!this.wasChased) {
+      this.perfectEscapes++;
+      this.unlockAchievement('ghost');
+      this.updateDailyProgress('stealth_runs', 1);
+    }
     this.unlockAchievement('clean_escape');
-    this.checkHouseUnlocks();
+    if (totalWon >= 1500) this.unlockAchievement('big_haul');
+    if (this.gameTimer < 90) this.unlockAchievement('speedrunner');
+    this.updateDailyProgress('daily_money', totalWon);
+
+    this.audioManager?.playProceduralSound('victory', null, { volume: 0.85 });
     this.emit('victory', {
       money: this.sessionMoney,
+      stealthBonus,
+      speedBonus,
+      totalWon,
       items: this.collectedItems,
       time: this.gameTimer,
-      noiseLevel: this.player.noiseLevel,
+      wasChased: this.wasChased,
+      achievements: this.newlyUnlockedAchievements,
     });
     this.saveProgress();
   }
+
   gameOver(reason = 'caught') {
     this.gameState = GAME_CONFIG.GAME_STATES.GAME_OVER;
     this.timesCaught++;
     this.stats.totalRuns++;
     this.stats.totalPlayTime += this.gameTimer;
-    const lostMoney = Math.floor(this.sessionMoney * 0.5);
+    const lostMoney = this.sessionMoney;
+    const itemsLost = this.inventory.length;
     this.sessionMoney = 0;
-    this.emit('gameOver', { reason, lostMoney, itemsLost: this.inventory.length });
+    this.inventory = [];
+    this.audioManager?.playProceduralSound('caught', null, { volume: 0.85 });
+
+    const quips = GAME_CONFIG.GRANNY_QUIPS_CAUGHT;
+    const quip = reason === 'timeout'
+      ? '« Il fait trop nuit, j’ai fermé les volets à double tour ! »'
+      : quips[Math.floor(Math.random() * quips.length)];
+
+    this.emit('gameOver', { reason, lostMoney, itemsLost, timeSurvived: this.gameTimer, quip });
     this.saveProgress();
   }
-  checkHouseUnlocks() {
-    GAME_CONFIG.HOUSES.forEach(house => {
-      if (!house.unlocked && this.totalMoney >= house.cost) {
-        house.unlocked = true;
-        this.emit('houseUnlocked', house);
-      }
-    });
-    if (Object.values(this.achievements).length >= GAME_CONFIG.ACHIEVEMENTS.length) {
+
+  unlockHouse(houseId) {
+    const h = GAME_CONFIG.HOUSES.find((x) => x.id === houseId);
+    if (!h || this.isHouseUnlocked(houseId)) return false;
+    if (this.totalMoney < h.cost) return false;
+    this.totalMoney -= h.cost;
+    this.unlockedHouses.push(houseId);
+    h.unlocked = true;
+    this.audioManager?.playProceduralSound('sell', null, { volume: 0.8 });
+    if (this.unlockedHouses.length >= GAME_CONFIG.HOUSES.length) {
       this.unlockAchievement('house_collector');
     }
-  }
-  buyUpgrade(upgradeId) {
-    const upgrade = GAME_CONFIG.UPGRADES.find(u => u.id === upgradeId);
-    if (!upgrade) return false;
-    const currentLevel = this.upgrades[upgradeId] || 0;
-    if (currentLevel >= upgrade.maxLevel) return false;
-    const cost = upgrade.cost * (currentLevel + 1);
-    if (this.totalMoney < cost) return false;
-    this.totalMoney -= cost;
-    this.upgrades[upgradeId] = currentLevel + 1;
-    this.applyUpgradeEffects(upgradeId, currentLevel + 1);
-    this.emit('upgradeBought', upgradeId, currentLevel + 1);
-    this.checkAchievements('upgrade_master');
     this.saveProgress();
     return true;
   }
-  applyUpgradeEffects(upgradeId, level) {
-    const upgrade = GAME_CONFIG.UPGRADES.find(u => u.id === upgradeId);
-    if (!upgrade) return;
-    const effects = upgrade.effect(level);
-    Object.entries(effects).forEach(([key, value]) => {
-      switch (key) {
-        case 'noiseReduction':
-          this.player.noiseDecay *= (1 + value);
-          break;
-        case 'staminaBonus':
-          this.player.maxStamina = GAME_CONFIG.PLAYER.STAMINA_MAX + value;
-          this.player.stamina = this.player.maxStamina;
-          break;
-        case 'silentWalk':
-          GAME_CONFIG.NOISE.WALK = 0;
-          break;
-        case 'nightVision':
-          break;
-        case 'extraSlots':
-          this.maxInventorySlots += value;
-          break;
-        case 'lockpickSpeed':
-          break;
-        case 'hideExitSpeed':
-          break;
-        case 'grannyProximityAlert':
-          break;
+
+  isHouseUnlocked(houseId) {
+    return houseId === 'classic' || this.unlockedHouses.includes(houseId);
+  }
+
+  buyUpgrade(upgradeId) {
+    const up = GAME_CONFIG.UPGRADES.find((u) => u.id === upgradeId);
+    if (!up) return false;
+    const cur = this.upgrades[upgradeId] || 0;
+    if (cur >= up.maxLevel) return false;
+    const cost = Math.round(up.cost * (cur + 1));
+    if (this.totalMoney < cost) return false;
+
+    this.totalMoney -= cost;
+    this.upgrades[upgradeId] = cur + 1;
+    this.applyAllUpgrades();
+    this.audioManager?.playProceduralSound('sell', null, { volume: 0.75 });
+
+    const totalLevels = Object.values(this.upgrades).reduce((a, b) => a + b, 0);
+    if (totalLevels >= 5) this.unlockAchievement('upgrade_master');
+
+    this.emit('upgradeBought', upgradeId, cur + 1);
+    this.saveProgress();
+    return true;
+  }
+
+  applyAllUpgrades() {
+    this.maxInventorySlots = 8;
+    this.sellMult = 1.0;
+    this.doorNoiseMult = 1.0;
+    this.grannyRadar = false;
+    if (this.player) {
+      this.player.speedMult = 1.0;
+      this.player.noiseReduction = 0.0;
+      this.player.walkNoiseMult = 1.0;
+      this.player.maxStamina = GAME_CONFIG.PLAYER.STAMINA_MAX;
+      this.player.staminaRegenBonus = 0;
+      this.player.applyFlashlightBoost(0);
+    }
+
+    Object.entries(this.upgrades).forEach(([id, level]) => {
+      const up = GAME_CONFIG.UPGRADES.find((u) => u.id === id);
+      if (!up || !level) return;
+      const fx = up.effect(level);
+      if (fx.extraSlots) this.maxInventorySlots += fx.extraSlots;
+      if (fx.sellMult) this.sellMult = fx.sellMult;
+      if (fx.doorNoiseMult) this.doorNoiseMult = fx.doorNoiseMult;
+      if (fx.grannyRadar) this.grannyRadar = true;
+      if (this.player) {
+        if (fx.speedMult) this.player.speedMult = fx.speedMult;
+        if (fx.noiseReduction) this.player.noiseReduction = fx.noiseReduction;
+        if (fx.walkNoiseMult) this.player.walkNoiseMult = fx.walkNoiseMult;
+        if (fx.staminaBonus) this.player.maxStamina = GAME_CONFIG.PLAYER.STAMINA_MAX + fx.staminaBonus;
+        if (fx.regenBonus) this.player.staminaRegenBonus = fx.regenBonus;
+        if (fx.flashlightBoost) this.player.applyFlashlightBoost(fx.flashlightBoost);
       }
     });
   }
-  getUpgradeLevel(upgradeId) {
-    return this.upgrades[upgradeId] || 0;
+
+  getMaxSlots() { return this.maxInventorySlots; }
+  getInventory() { return this.inventory; }
+  getCollection() { return Object.values(this.collection); }
+  getTotalMoney() { return this.totalMoney; }
+  getSessionMoney() { return this.sessionMoney; }
+  getGameTime() { return this.gameTimer; }
+  getDailyChallenges() { return Object.values(this.dailyChallenges); }
+
+  getAchievements() {
+    return GAME_CONFIG.ACHIEVEMENTS.map((a) => ({
+      ...a,
+      unlocked: !!this.achievements[a.id],
+    }));
   }
-  getMaxSlots() {
-    return this.maxInventorySlots;
-  }
-  getInventory() {
-    return this.inventory;
-  }
-  getTotalMoney() {
-    return this.totalMoney;
-  }
-  getSessionMoney() {
-    return this.sessionMoney;
-  }
+
   sellInventory() {
-    const total = this.inventory.reduce((sum, item) => sum + item.finalPrice, 0);
-    this.totalMoney += total;
-    this.inventory = [];
-    this.emit('inventorySold', total);
-    this.saveProgress();
+    const total = this.inventory.reduce((s, i) => s + (i.finalPrice ?? i.value ?? 0), 0);
+    if (total > 0) {
+      this.totalMoney += total;
+      this.stats.totalMoneyEarned += total;
+      this.inventory = [];
+      this.sessionMoney = 0;
+      this.audioManager?.playProceduralSound('sell', null, { volume: 0.75 });
+      this.saveProgress();
+    }
     return total;
   }
+
   dropItem(index) {
     if (index >= 0 && index < this.inventory.length) {
-      const item = this.inventory.splice(index, 1)[0];
+      const [item] = this.inventory.splice(index, 1);
+      this.sessionMoney = Math.max(0, this.sessionMoney - (item.finalPrice ?? 0));
       this.emit('itemDropped', item);
     }
   }
-  getStats() {
-    return { ...this.stats };
-  }
-  getAchievements() {
-    return GAME_CONFIG.ACHIEVEMENTS.map(a => ({
-      ...a,
-      unlocked: !!this.achievements[a.id],
-      unlockDate: this.achievements[a.id]?.date,
-    }));
-  }
-  getDailyChallenges() {
-    return Object.values(this.dailyChallenges);
-  }
-  getUpgrades() {
-    return GAME_CONFIG.UPGRADES.map(u => ({
-      ...u,
-      level: this.upgrades[u.id] || 0,
-      canAfford: this.totalMoney >= u.cost * ((this.upgrades[u.id] || 0) + 1),
-    }));
-  }
-  getAvailableHouses() {
-    return GAME_CONFIG.HOUSES.map(h => ({
-      ...h,
-      canAfford: this.totalMoney >= h.cost,
-    }));
-  }
+
   loadProgress() {
-    const saved = localStorage.getItem('rob-a-granny-progress');
-    if (saved) {
-      try {
-        const data = JSON.parse(saved);
+    try {
+      const data = JSON.parse(localStorage.getItem('rob-a-granny-progress-v2') || 'null');
+      if (data) {
         this.totalMoney = data.totalMoney || 0;
-        this.stats = { ...this.stats, ...data.stats };
+        this.stats = { ...this.stats, ...(data.stats || {}) };
         this.upgrades = data.upgrades || {};
         this.achievements = data.achievements || {};
         this.dailyChallenges = data.dailyChallenges || {};
-        this.lastDailyReset = data.lastDailyReset || 0;
-        this.currentHouse = data.currentHouse || 'classic';
-        Object.entries(this.upgrades).forEach(([id, level]) => {
-          this.applyUpgradeEffects(id, level);
+        this.lastDailyReset = data.lastDailyReset || '';
+        this.collection = data.collection || {};
+        this.unlockedHouses = Array.isArray(data.unlockedHouses) ? data.unlockedHouses : ['classic'];
+        this.escapedCount = data.escapedCount || 0;
+        this.perfectEscapes = data.perfectEscapes || 0;
+        this.timesCaught = data.timesCaught || 0;
+        GAME_CONFIG.HOUSES.forEach((h) => {
+          h.unlocked = this.isHouseUnlocked(h.id);
         });
-      } catch (e) {
-        console.warn('Failed to load progress:', e);
       }
-    }
-    const houses = localStorage.getItem('rob-a-granny-houses');
-    if (houses) {
-      try {
-        const data = JSON.parse(houses);
-        GAME_CONFIG.HOUSES.forEach(h => {
-          if (data[h.id]) h.unlocked = data[h.id].unlocked;
-        });
-      } catch (e) {}
-    }
+    } catch {}
   }
+
   saveProgress() {
-    const data = {
-      totalMoney: this.totalMoney,
-      stats: this.stats,
-      upgrades: this.upgrades,
-      achievements: this.achievements,
-      dailyChallenges: this.dailyChallenges,
-      lastDailyReset: this.lastDailyReset,
-      currentHouse: this.currentHouse,
-    };
-    localStorage.setItem('rob-a-granny-progress', JSON.stringify(data));
-    const houses = {};
-    GAME_CONFIG.HOUSES.forEach(h => {
-      houses[h.id] = { unlocked: h.unlocked };
-    });
-    localStorage.setItem('rob-a-granny-houses', JSON.stringify(houses));
+    try {
+      localStorage.setItem('rob-a-granny-progress-v2', JSON.stringify({
+        totalMoney: this.totalMoney,
+        stats: this.stats,
+        upgrades: this.upgrades,
+        achievements: this.achievements,
+        dailyChallenges: this.dailyChallenges,
+        lastDailyReset: this.lastDailyReset,
+        collection: this.collection,
+        unlockedHouses: this.unlockedHouses,
+        escapedCount: this.escapedCount,
+        perfectEscapes: this.perfectEscapes,
+        timesCaught: this.timesCaught,
+      }));
+    } catch {}
   }
+
   resetProgress() {
     this.totalMoney = 0;
-    this.stats = {
-      totalPlayTime: 0,
-      totalRuns: 0,
-      successfulRuns: 0,
-      totalItemsCollected: 0,
-      totalMoneyEarned: 0,
-      highestSingleRun: 0,
-      favoriteHouse: 'classic',
-    };
     this.upgrades = {};
     this.achievements = {};
-    this.dailyChallenges = {};
-    this.lastDailyReset = 0;
-    this.currentHouse = 'classic';
-    GAME_CONFIG.HOUSES.forEach(h => {
-      h.unlocked = h.id === 'classic';
-    });
-    localStorage.removeItem('rob-a-granny-progress');
-    localStorage.removeItem('rob-a-granny-houses');
-    this.emit('progressReset');
+    this.collection = {};
+    this.unlockedHouses = ['classic'];
+    this.escapedCount = 0;
+    this.perfectEscapes = 0;
+    this.timesCaught = 0;
+    this.stats = { totalPlayTime: 0, totalRuns: 0, successfulRuns: 0, totalItemsCollected: 0, totalMoneyEarned: 0, highestSingleRun: 0 };
+    this.lastDailyReset = '';
+    GAME_CONFIG.HOUSES.forEach((h) => (h.unlocked = h.id === 'classic'));
+    localStorage.removeItem('rob-a-granny-progress-v2');
+    this.initDailyChallenges();
+    this.applyAllUpgrades();
   }
-  pause() {
-    if (this.gameState === GAME_CONFIG.GAME_STATES.PLAYING) {
-      this.gameState = GAME_CONFIG.GAME_STATES.PAUSED;
-      this.emit('paused');
-    }
-  }
-  resume() {
-    if (this.gameState === GAME_CONFIG.GAME_STATES.PAUSED) {
-      this.gameState = GAME_CONFIG.GAME_STATES.PLAYING;
-      this.emit('resumed');
-    }
-  }
-  getGameState() {
-    return this.gameState;
-  }
-  getGameTime() {
-    return this.gameTimer;
-  }
-  dispose() {
-    this.clear();
-  }
+
+  pause() { if (this.gameState === GAME_CONFIG.GAME_STATES.PLAYING) this.gameState = GAME_CONFIG.GAME_STATES.PAUSED; }
+  resume() { if (this.gameState === GAME_CONFIG.GAME_STATES.PAUSED) this.gameState = GAME_CONFIG.GAME_STATES.PLAYING; }
+  dispose() { this.clear(); }
 }

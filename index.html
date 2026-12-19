@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Rob a Granny — Infiltration 3D</title>
+  <meta name="description" content="Infiltrez la maison de Mamie, volez ses trésors cachés et fuyez vers la camionnette sans vous faire repérer.">
+  <meta property="og:title" content="Rob a Granny — Infiltration 3D">
+  <meta property="og:description" content="Infiltrez la maison de Mamie, volez ses trésors cachés et fuyez vers la camionnette sans vous faire repérer.">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,800&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <div id="loading" class="loading-screen">
+    <div class="loading-brand">Rob a Granny</div>
+    <div class="loading-text" id="loading-text">Préparation du cambriolage...</div>
+    <div class="loading-track"><div class="loading-fill" id="loading-progress"></div></div>
+  </div>
+
+  <canvas id="game-canvas"></canvas>
+
+  <div class="touch-controls" id="touch-controls" aria-hidden="true">
+    <div class="touch-joystick-base" id="joystick-base">
+      <div class="touch-joystick-knob" id="joystick-knob"></div>
+    </div>
+    <div class="touch-actions">
+      <button id="btn-touch-lamp" class="touch-btn" type="button" aria-label="Lampe">F</button>
+      <button id="btn-touch-crouch" class="touch-btn" type="button" aria-label="Accroupir">C</button>
+      <button id="btn-touch-run" class="touch-btn" type="button" aria-label="Courir">Shift</button>
+      <button id="btn-touch-interact" class="touch-btn primary" type="button" aria-label="Interagir">E</button>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

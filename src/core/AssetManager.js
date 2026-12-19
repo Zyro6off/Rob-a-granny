@@ -22,7 +22,9 @@ export class AssetManager extends EventEmitter {
     try {
       const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
       this.gltfLoader = new GLTFLoader(this.loadingManager);
-      this.gltfLoader.setParserOptions({ onlyExtract: false });
+      if (typeof this.gltfLoader.setParserOptions === 'function') {
+        this.gltfLoader.setParserOptions({ onlyExtract: false });
+      }
     } catch (e) {
       console.warn('GLTFLoader not available:', e);
     }
